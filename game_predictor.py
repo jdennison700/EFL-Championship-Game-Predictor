@@ -12,8 +12,14 @@ TEST_START_SEASON = TRAIN_CUTOFF_SEASON + 1
 def load_data():
     """Load and process championship data."""
 
-    season_combiner.get_latest_2026_data()
-    season_combiner.make_combined_csv()
+    # Ask user if they want to update the dataset
+    update = input("Do you want to update the dataset with the latest 2026 data? (y/n): ").strip().lower()
+    if update == 'y':
+        print("Updating dataset with the latest 2026 data...")
+        season_combiner.get_latest_2026_data()
+        season_combiner.make_combined_csv()
+    else:
+        print("Using existing dataset without updating.")
 
     scores = pd.read_csv('Datasets/combined_championship_seasons_2019-2026.csv')
 
@@ -190,102 +196,47 @@ def train_logistic_model(X, y, meta):
 })
     return model, y_probs, y_test, meta, importance
 
-def get_latest_stats(team, team_hist, window=5):
-    """Get the latest rolling stats for a team."""
-    # Filter for games that have been played (have a result)
-    df = team_hist[(team_hist['team'] == team) & (team_hist['goals_for'].notna())].sort_values('date')
-    if df.empty:
-        return None
-    
-    last_row = df.iloc[-1]
-    last_season = last_row['season']
-    last_date = last_row['date']
-    
-    # Use only current season data for stats
-    season_df = df[df['season'] == last_season]
-    
-    stats = {'last_date': last_date}
-    for feat in FORM_FEATURES:
-        stats[f"{feat}_s2d"] = season_df[feat].mean()
-        stats[f"{feat}_l{window}"] = season_df[feat].tail(window).mean()
-    
-    return stats
-
-def predict_interactive(model, current_elo, team_hist, upcoming_games, window=5):
-    """Interactive loop for user predictions."""
+def predict_interactive(fixtures):
+    """Ask for a date and show the predictions and results for that day."""
     print("\n--- Interactive Match Predictor ---")
     print("Type 'exit' to quit.")
-    
+
     while True:
-        home = input("\nEnter Home Team (or 'today'): ").strip()
-        if home.lower() == 'exit': break
-        
-        if home.lower() == 'today':
+        date_str = input("\nEnter a date (YYYY-MM-DD) [Default: next fixtures]: ").strip()
+        if date_str.lower() == 'exit':
+            break
+
+        if date_str:
+            try:
+                date = pd.to_datetime(date_str, format='%Y-%m-%d')
+            except ValueError:
+                print("Invalid date. Use YYYY-MM-DD.")
+                continue
+        else:
             today = pd.Timestamp.now().normalize()
-            todays_games = upcoming_games[upcoming_games['Date'].dt.normalize() == today]
-            
-            if todays_games.empty:
-                print(f"No games found for today ({today.date()}) in the dataset.")
-            else:
-                print(f"\n--- Games for {today.date()} ---")
-                for _, row in todays_games.iterrows():
-                    print(f"{row['Home Team']} vs {row['Away Team']}: Home Win Prob {row['win_prob']:.1%}")
+            upcoming = fixtures[(fixtures['Date'] >= today) & fixtures['y_home_win'].isna()]
+            if upcoming.empty:
+                print("No upcoming fixtures found in the dataset.")
+                continue
+            date = upcoming['Date'].min().normalize()
+
+        days_games = fixtures[fixtures['Date'].dt.normalize() == date]
+        if days_games.empty:
+            print(f"No games found for {date.date()}.")
             continue
 
-        away = input("Enter Away Team: ").strip()
-        if away.lower() == 'exit': break
-        
-        if home not in current_elo or away not in current_elo:
-            print("Team not found in history.")
-            continue
-            
-        h_stats = get_latest_stats(home, team_hist, window)
-        a_stats = get_latest_stats(away, team_hist, window)
-        
-        if not h_stats or not a_stats:
-            print("Insufficient history for one of the teams.")
-            continue
-            
-        # Build feature vector
-        features = {}
-        for feat in FORM_FEATURES:
-            features[f"{feat}_s2d_pre_diff"] = h_stats[f"{feat}_s2d"] - a_stats[f"{feat}_s2d"]
-            features[f"{feat}_l{window}_pre_diff"] = h_stats[f"{feat}_l{window}"] - a_stats[f"{feat}_l{window}"]
-            
-        try:
-            date_str = input("Enter Game Date (YYYY-MM-DD) [Default: Today]: ").strip()
-            if date_str:
-                game_date = pd.to_datetime(date_str)
+        print(f"\n--- Games for {date.date()} ---")
+        for _, row in days_games.iterrows():
+            if pd.isna(row['win_prob']):
+                prediction = "No prediction (not enough history)"
             else:
-                game_date = pd.Timestamp.now().normalize()
-        except (ValueError, TypeError):
-            print("Invalid date.")
-            continue
-            
-        h_rest = (game_date - h_stats['last_date']).days
-        a_rest = (game_date - a_stats['last_date']).days
-        features['rest_days_capped_diff'] = np.clip(h_rest, 0, 21) - np.clip(a_rest, 0, 21)
-        
-        features['elo_diff'] = current_elo[home] - current_elo[away]
-        
-        # Create DataFrame with correct column order matching training
-        feature_order = []
-        for feat in FORM_FEATURES:
-            feature_order.append(f"{feat}_s2d_pre_diff")
-            feature_order.append(f"{feat}_l{window}_pre_diff")
-        feature_order.append('rest_days_capped_diff')
-        feature_order.append('elo_diff')
-        
-        X_input = pd.DataFrame([features])[feature_order]
-        
-        prob = model.predict_proba(X_input)[0][1]
-        print(f"\nPrediction for {home} vs {away}:")
-        print(f"Home Win Probability: {prob:.1%}")
-        print(f"Home Elo: {current_elo[home]:.0f}, Away Elo: {current_elo[away]:.0f}")
+                prediction = f"Home Win Prob {row['win_prob']:.1%}"
+            result = "" if pd.isna(row['y_home_win']) else f" | Result {row['Result']}"
+            print(f"{row['Home Team']} vs {row['Away Team']}: {prediction}{result}")
 
 def main():
     games = load_data()
-    games_elo, current_elo = add_elo_pregame(games)
+    games_elo, _ = add_elo_pregame(games)
     team_hist = build_team_history(games_elo)
     team_hist = add_rollups(team_hist, window=5)
 
@@ -302,8 +253,10 @@ def main():
     if not test_meta[~upcoming_mask].empty:
         print(f"\nLog Loss (Completed Games): {log_loss(y_true[~upcoming_mask], probs[~upcoming_mask]):.4f}")
 
-    # Start interactive mode
-    predict_interactive(model, current_elo, team_hist, test_meta[upcoming_mask], window=5)
+    # Start interactive mode with every fixture since the test season began
+    fixtures = games[games['Season'] >= TEST_START_SEASON].copy()
+    fixtures['win_prob'] = fixtures['game_id'].map(test_meta.set_index('game_id')['win_prob'])
+    predict_interactive(fixtures)
 
 if __name__ == "__main__":
     main()
